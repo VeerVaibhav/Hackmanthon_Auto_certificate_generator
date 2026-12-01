@@ -74,7 +74,17 @@ def is_email_configured(config=None):
 
 
 def read_csv(uploaded_file):
-    return pd.read_csv(uploaded_file)
+    """Read an uploaded CSV file and normalize Name/Email columns."""
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+    df = pd.read_csv(uploaded_file)
+    df.columns = [str(col).strip() for col in df.columns]
+    if {"Name", "Email"}.issubset(df.columns):
+        df = df.dropna(subset=["Name", "Email"]).copy()
+        df["Name"] = df["Name"].astype(str).str.strip()
+        df["Email"] = df["Email"].astype(str).str.strip()
+        df = df[(df["Name"] != "") & (df["Email"] != "")].reset_index(drop=True)
+    return df
 
 
 def generate_certificate(name):
@@ -115,17 +125,9 @@ def show_certificates(df, ui):
         ui.image(cert_image, caption=f"Certificate for {name}")
 
 
-def send_email(to_address, name, image_bytes, config=None):
-    """Send a generated certificate PNG via Gmail SMTP using a Google App Password."""
-    cfg = config or get_email_config()
+def _build_certificate_message(to_address, name, image_bytes, cfg):
+    """Build an EmailMessage with the participant's certificate PNG attached."""
     email_address = cfg["email_address"]
-    app_password = cfg["app_password"]
-
-    if not is_email_configured(cfg):
-        raise ValueError(
-            "Gmail credentials are not configured. Set EMAIL_ADDRESS and EMAIL_APP_PASSWORD in your .env file."
-        )
-
     msg = EmailMessage()
     msg["From"] = (
         f"{cfg['sender_name']} <{email_address}>" if cfg["sender_name"] else email_address
@@ -140,27 +142,45 @@ def send_email(to_address, name, image_bytes, config=None):
 
     safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in str(name).strip())
     filename = f"{safe_name or 'participant'}_certificate.png"
+    raw_bytes = image_bytes.getvalue() if hasattr(image_bytes, "getvalue") else bytes(image_bytes)
     msg.add_attachment(
-        image_bytes.getvalue(),
+        raw_bytes,
         maintype="image",
         subtype="png",
         filename=filename,
     )
+    return msg
 
+
+def _open_smtp_connection(cfg):
+    """Open and authenticate an SMTP connection using the provided config."""
+    email_address = cfg["email_address"]
+    app_password = cfg["app_password"]
     if cfg["smtp_port"] == 465:
-        with smtplib.SMTP_SSL(cfg["smtp_server"], cfg["smtp_port"], timeout=30) as server:
-            server.login(email_address, app_password)
-            server.send_message(msg)
+        server = smtplib.SMTP_SSL(cfg["smtp_server"], cfg["smtp_port"], timeout=30)
     else:
-        with smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"], timeout=30) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
-            server.login(email_address, app_password)
-            server.send_message(msg)
+        server = smtplib.SMTP(cfg["smtp_server"], cfg["smtp_port"], timeout=30)
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
+    server.login(email_address, app_password)
+    return server
 
 
-def send_all_emails(df, ui):
+def send_email(to_address, name, image_bytes, config=None):
+    """Send a single generated certificate PNG via Gmail SMTP using a Google App Password."""
+    cfg = config or get_email_config()
+    if not is_email_configured(cfg):
+        raise ValueError(
+            "Gmail credentials are not configured. Set EMAIL_ADDRESS and EMAIL_APP_PASSWORD in your .env file."
+        )
+
+    msg = _build_certificate_message(to_address, name, image_bytes, cfg)
+    with _open_smtp_connection(cfg) as server:
+        server.send_message(msg)
+
+
+def send_all_emails(df, ui, on_sent=None):
     """Generate and email certificates to all participants in the DataFrame."""
     cfg = get_email_config()
     if not is_email_configured(cfg):
@@ -168,29 +188,52 @@ def send_all_emails(df, ui):
             "Email credentials are not configured. Please update EMAIL_ADDRESS and "
             "EMAIL_APP_PASSWORD in your `.env` file with your Gmail address and Google App Password."
         )
-        return
+        return 0, []
 
     total = len(df)
     if total == 0:
         ui.warning("No participants found to email.")
-        return
+        return 0, []
 
+    status_slot = ui.empty()
     progress_bar = ui.progress(0)
     sent_count = 0
     error_list = []
 
-    for i, (_, row) in enumerate(df.iterrows()):
-        name = str(row["Name"]).strip()
-        email = str(row["Email"]).strip()
+    try:
+        server = _open_smtp_connection(cfg)
+    except Exception as e:
+        ui.error(f"Could not connect or log in to SMTP server: {e}")
+        return 0, [f"SMTP connection/login failed: {e}"]
+
+    try:
+        for i, (idx, row) in enumerate(df.iterrows()):
+            name = str(row["Name"]).strip()
+            email = str(row["Email"]).strip()
+            status_slot.info(f"Sending ({i + 1}/{total}) to **{name}** ({email})...")
+            try:
+                cert_image = generate_certificate(name)
+                msg = _build_certificate_message(email, name, cert_image, cfg)
+                try:
+                    server.send_message(msg)
+                except smtplib.SMTPServerDisconnected:
+                    server = _open_smtp_connection(cfg)
+                    server.send_message(msg)
+                sent_count += 1
+                if on_sent is not None:
+                    on_sent(idx)
+            except Exception as e:
+                error_list.append(f"Failed to send to {email} ({name}): {e}")
+            progress_bar.progress((i + 1) / total)
+    finally:
+        status_slot.empty()
         try:
-            cert_image = generate_certificate(name)
-            send_email(email, name, cert_image, config=cfg)
-            sent_count += 1
-        except Exception as e:
-            error_list.append(f"Failed to send to {email} ({name}): {e}")
-        progress_bar.progress((i + 1) / total)
+            server.quit()
+        except Exception:
+            pass
 
     if sent_count > 0:
         ui.success(f"Sent {sent_count}/{total} certificates successfully!")
     for err in error_list:
         ui.error(err)
+    return sent_count, error_list
